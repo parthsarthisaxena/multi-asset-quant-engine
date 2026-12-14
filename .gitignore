@@ -1,0 +1,18 @@
+# Secrets & local configs
+.env
+*.env
+.vscode/
+
+# Runtime logs, state & scratch research
+logs/
+research/
+paper_state.json
+paper_state.json.tmp
+paper_events.csv
+
+# Python artifacts
+__pycache__/
+*.py[cod]
+.venv/
+venv/
+.DS_Store

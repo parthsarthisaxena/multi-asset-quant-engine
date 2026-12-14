@@ -1,0 +1,8 @@
+numpy>=1.26.0
+pandas>=2.1.0
+matplotlib>=3.8.0
+yfinance>=0.2.40
+requests>=2.31.0
+pyotp>=2.9.0
+smartapi-python>=1.4.8
+websocket-client>=1.7.0

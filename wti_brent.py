@@ -1,0 +1,338 @@
+from dataclasses import dataclass
+from typing import List, Optional
+
+import matplotlib.pyplot as plt
+import numpy as np
+import pandas as pd
+import yfinance as yf
+
+
+# ==========================================
+# 1. CONFIGURATION
+# ==========================================
+@dataclass
+class InstrumentConfig:
+    symbol: str
+    ticker: str
+    reversal_times: List[str]
+    lot_size: int = 100                # 100 barrels (Micro WTI / Mini equivalent)
+    atr_period: int = 14
+    atr_multiplier: float = 2.0        # Locked Row #2
+    max_atr: Optional[float] = 0.40    # USD equivalent of ~₹30-35 ATR cap
+    partial_weight: float = 0.50       # 50% at 1:1, 50% runner
+    min_extension_atr: float = 1.0     # Prior 3-bar move >= 1.0x ATR
+    use_trailing_runner: bool = True   # Trail runner by 1x ATR after T1
+    use_1h_ema_filter: bool = True     # 1-hour 7 EMA regime filter
+    ema_period: int = 7
+    runner_rr: float = 3.0
+    lookback_bars: int = 3
+    eod_exit_time: str = "23:25"       # IST square-off
+    commission_per_order: float = 2.0  # USD per leg
+    slippage_points: float = 0.02      # 2 ticks ($0.02) per fill
+    
+
+# ==========================================
+# 2. YFINANCE INTRADAY DATA LOADER (IST)
+# ==========================================
+def fetch_yf_intraday(ticker: str, period: str = "60d", interval: str = "5m") -> pd.DataFrame:
+    df = yf.download(ticker, period=period, interval=interval, progress=False, auto_adjust=False)
+    if df.empty:
+        raise ValueError(f"No data returned from yfinance for {ticker}")
+
+    # Flatten MultiIndex columns if present
+    if isinstance(df.columns, pd.MultiIndex):
+        df.columns = df.columns.get_level_values(0)
+
+    df = df.rename(columns=str.lower)[["open", "high", "low", "close", "volume"]].dropna()
+
+    # Convert timestamps to IST and remove tz info
+    if df.index.tz is None:
+        df.index = df.index.tz_localize("UTC").tz_convert("Asia/Kolkata").tz_localize(None)
+    else:
+        df.index = df.index.tz_convert("Asia/Kolkata").tz_localize(None)
+
+    df = df[~df.index.duplicated(keep="first")].sort_index()
+    return df.astype(float)
+
+
+# ==========================================
+# 3. INDICATORS (ATR + 1H 7 EMA REGIME)
+# ==========================================
+def add_indicators(df: pd.DataFrame, atr_period: int = 14, ema_period: int = 7) -> pd.DataFrame:
+    df = df.copy()
+    tr = pd.concat(
+        [
+            df["high"] - df["low"],
+            (df["high"] - df["close"].shift(1)).abs(),
+            (df["low"] - df["close"].shift(1)).abs(),
+        ],
+        axis=1,
+    ).max(axis=1)
+    df["atr"] = tr.rolling(window=atr_period).mean()
+
+    # 1-hour 7 EMA regime (shifted by 1 bar so only completed 1H candles are used)
+    h1 = df["close"].resample("1h").last().dropna().to_frame(name="close_1h")
+    h1["ema_1h"] = h1["close_1h"].ewm(span=ema_period, adjust=False).mean()
+    h1["regime_1h"] = np.where(h1["close_1h"] > h1["ema_1h"], 1, -1)
+    h1["regime_1h"] = h1["regime_1h"].shift(1)
+
+    df["regime_1h"] = h1["regime_1h"].reindex(df.index, method="ffill")
+    return df
+
+
+# ==========================================
+# 4. EVENT-DRIVEN BACKTEST ENGINE
+# ==========================================
+def run_backtest(
+    df: pd.DataFrame,
+    cfg: InstrumentConfig,
+    initial_capital: float = 10_000.0,
+) -> tuple[pd.DataFrame, pd.DataFrame]:
+    trades = []
+    equity_records = []
+
+    capital = initial_capital
+    active_trade: Optional[dict] = None
+    runner_weight = 1.0 - cfg.partial_weight
+
+    timestamps = df.index
+    opens = df["open"].values
+    highs = df["high"].values
+    lows = df["low"].values
+    closes = df["close"].values
+    atrs = df["atr"].values
+    regimes = df["regime_1h"].values
+
+    for i in range(cfg.atr_period + cfg.lookback_bars, len(df)):
+        ts = timestamps[i]
+        time_str = ts.strftime("%H:%M")
+        o, h, l, c, atr = opens[i], highs[i], lows[i], closes[i], atrs[i]
+
+        # --- MANAGE ACTIVE TRADE ---
+        if active_trade is not None:
+            direction = active_trade["direction"]
+            entry_price = active_trade["entry_price"]
+            sl = active_trade["sl"]
+            t1 = active_trade["t1"]
+            t2 = active_trade["t2"]
+
+            sl_hit = (l <= sl) if direction == 1 else (h >= sl)
+            if sl_hit:
+                exit_price = sl - (cfg.slippage_points * direction)
+                rem_w = active_trade["remaining_weight"]
+                net_pnl = ((exit_price - entry_price) * direction * cfg.lot_size * rem_w) - cfg.commission_per_order
+
+                capital += net_pnl
+                active_trade["realized_pnl"] += net_pnl
+                active_trade["exit_time"] = ts
+                active_trade["exit_price_final"] = exit_price
+                active_trade["exit_reason"] = (
+                    "INITIAL_SL" if not active_trade["t1_hit"]
+                    else ("TRAIL_SL" if cfg.use_trailing_runner else "CTC_SL")
+                )
+                trades.append(active_trade)
+                active_trade = None
+
+            else:
+                if not active_trade["t1_hit"]:
+                    t1_hit = (h >= t1) if direction == 1 else (l <= t1)
+                    if t1_hit:
+                        t1_exit = t1 - (cfg.slippage_points * direction)
+                        net_t1 = ((t1_exit - entry_price) * direction * cfg.lot_size * cfg.partial_weight) - cfg.commission_per_order
+
+                        capital += net_t1
+                        active_trade["realized_pnl"] += net_t1
+                        active_trade["t1_hit"] = True
+                        active_trade["t1_time"] = ts
+                        active_trade["remaining_weight"] = runner_weight
+                        active_trade["sl"] = entry_price
+
+                if active_trade is not None and active_trade["t1_hit"]:
+                    if cfg.use_trailing_runner and not np.isnan(atr):
+                        if direction == 1:
+                            new_sl = c - atr
+                            if new_sl > active_trade["sl"]:
+                                active_trade["sl"] = new_sl
+                        else:
+                            new_sl = c + atr
+                            if new_sl < active_trade["sl"]:
+                                active_trade["sl"] = new_sl
+                    else:
+                        t2_hit = (h >= t2) if direction == 1 else (l <= t2)
+                        if t2_hit:
+                            t2_exit = t2 - (cfg.slippage_points * direction)
+                            net_t2 = ((t2_exit - entry_price) * direction * cfg.lot_size * runner_weight) - cfg.commission_per_order
+
+                            capital += net_t2
+                            active_trade["realized_pnl"] += net_t2
+                            active_trade["exit_time"] = ts
+                            active_trade["exit_price_final"] = t2_exit
+                            active_trade["exit_reason"] = "RUNNER_TP"
+                            trades.append(active_trade)
+                            active_trade = None
+
+            if active_trade is not None and time_str >= cfg.eod_exit_time:
+                exit_price = c - (cfg.slippage_points * direction)
+                rem_w = active_trade["remaining_weight"]
+                net_pnl = ((exit_price - entry_price) * direction * cfg.lot_size * rem_w) - cfg.commission_per_order
+
+                capital += net_pnl
+                active_trade["realized_pnl"] += net_pnl
+                active_trade["exit_time"] = ts
+                active_trade["exit_price_final"] = exit_price
+                active_trade["exit_reason"] = "EOD_EXIT"
+                trades.append(active_trade)
+                active_trade = None
+
+        # --- CHECK NEW ENTRY ---
+        if active_trade is None and time_str in cfg.reversal_times and not np.isnan(atr):
+            if cfg.max_atr is not None and atr > cfg.max_atr:
+                equity_records.append({"datetime": ts, "equity": capital})
+                continue
+
+            prior_move = closes[i - 1] - closes[i - 1 - cfg.lookback_bars]
+            if prior_move == 0 or abs(prior_move) < (cfg.min_extension_atr * atr):
+                equity_records.append({"datetime": ts, "equity": capital})
+                continue
+
+            direction = -1 if prior_move > 0 else 1
+
+            if cfg.use_1h_ema_filter:
+                if np.isnan(regimes[i]) or direction != regimes[i]:
+                    equity_records.append({"datetime": ts, "equity": capital})
+                    continue
+
+            entry_price = o + (cfg.slippage_points * direction)
+            risk_points = atr * cfg.atr_multiplier
+            if risk_points <= 0:
+                equity_records.append({"datetime": ts, "equity": capital})
+                continue
+
+            sl_price = entry_price - (risk_points * direction)
+            t1_price = entry_price + (risk_points * direction)
+            t2_price = entry_price + (risk_points * cfg.runner_rr * direction)
+
+            capital -= cfg.commission_per_order
+            active_trade = {
+                "symbol": cfg.symbol,
+                "entry_time": ts,
+                "trigger_slot": time_str,
+                "direction": direction,
+                "side": "LONG" if direction == 1 else "SHORT",
+                "regime_1h": int(regimes[i]) if not np.isnan(regimes[i]) else None,
+                "entry_price": round(entry_price, 4),
+                "atr_at_entry": round(atr, 4),
+                "initial_sl": round(sl_price, 4),
+                "sl": round(sl_price, 4),
+                "t1": round(t1_price, 4),
+                "t2": round(t2_price, 4),
+                "t1_hit": False,
+                "t1_time": None,
+                "remaining_weight": 1.0,
+                "realized_pnl": -cfg.commission_per_order,
+                "exit_time": None,
+                "exit_price_final": None,
+                "exit_reason": None,
+            }
+
+        equity_records.append({"datetime": ts, "equity": capital})
+
+    return pd.DataFrame(trades), pd.DataFrame(equity_records).set_index("datetime")
+
+
+# ==========================================
+# 5. METRICS & PLOTTING
+# ==========================================
+def calculate_metrics(trades_df: pd.DataFrame, equity_df: pd.DataFrame, initial_capital: float) -> dict:
+    if trades_df.empty:
+        return {"Total Trades": 0, "Net PnL ($)": 0.0, "Profit Factor": 0.0, "Sharpe Ratio": 0.0, "Max Drawdown (%)": 0.0}
+
+    pnl = trades_df["realized_pnl"]
+    wins = pnl[pnl > 0]
+    losses = pnl[pnl <= 0]
+
+    total_pnl = pnl.sum()
+    gross_profit = wins.sum()
+    gross_loss = abs(losses.sum())
+    profit_factor = gross_profit / gross_loss if gross_loss > 0 else np.inf
+
+    rolling_max = equity_df["equity"].cummax()
+    dd_pct = ((equity_df["equity"] - rolling_max) / rolling_max) * 100
+
+    daily_eq = equity_df["equity"].resample("1D").last().dropna()
+    daily_ret = daily_eq.pct_change().dropna()
+    sharpe = (daily_ret.mean() / daily_ret.std() * np.sqrt(252)) if daily_ret.std() > 0 else 0.0
+
+    return {
+        "Total Trades": len(trades_df),
+        "Win Rate (%)": round(len(wins) / len(pnl) * 100, 2),
+        "T1 Hit Rate (%)": round(trades_df["t1_hit"].mean() * 100, 2),
+        "Net PnL ($)": round(total_pnl, 2),
+        "Return (%)": round((total_pnl / initial_capital) * 100, 2),
+        "Profit Factor": round(profit_factor, 2),
+        "Sharpe Ratio": round(sharpe, 2),
+        "Max Drawdown (%)": round(dd_pct.min(), 2),
+    }
+
+
+def plot_performance(equity_df: pd.DataFrame, title: str, save_path: str):
+    rolling_max = equity_df["equity"].cummax()
+    dd_pct = ((equity_df["equity"] - rolling_max) / rolling_max) * 100
+
+    fig, (ax1, ax2) = plt.subplots(2, 1, figsize=(12, 7), sharex=True, gridspec_kw={"height_ratios": [3, 1]})
+    ax1.plot(equity_df.index, equity_df["equity"], color="#1f77b4", linewidth=1.5)
+    ax1.set_title(title)
+    ax1.set_ylabel("Equity ($)")
+    ax1.grid(True, alpha=0.3)
+
+    ax2.fill_between(equity_df.index, dd_pct, 0, color="#d62728", alpha=0.35)
+    ax2.set_ylabel("Drawdown (%)")
+    ax2.set_xlabel("Date")
+    ax2.grid(True, alpha=0.3)
+
+    plt.tight_layout()
+    plt.savefig(save_path, dpi=150)
+    plt.close()
+
+
+# ==========================================
+# 6. RUNNER (WTI & BRENT)
+# ==========================================
+if __name__ == "__main__":
+    INITIAL_CAPITAL = 10_000.0
+    TARGETS = [
+        InstrumentConfig(symbol="WTI", ticker="CL=F", reversal_times=[ "18:00", "11:00","20:40"]),
+        InstrumentConfig(symbol="BRENT", ticker="BZ=F", reversal_times=[ "18:00", "11:00","20:40"]),
+    ]
+
+    for cfg in TARGETS:
+        print(f"\n{'='*50}\nFetching 5m data for {cfg.symbol} ({cfg.ticker})...")
+        raw_df = fetch_yf_intraday(cfg.ticker, period="60d", interval="5m")
+        df_ind = add_indicators(raw_df, atr_period=cfg.atr_period, ema_period=cfg.ema_period)
+
+        trades_df, equity_df = run_backtest(df_ind, cfg, initial_capital=INITIAL_CAPITAL)
+        metrics = calculate_metrics(trades_df, equity_df, INITIAL_CAPITAL)
+
+        print(f"\n=== {cfg.symbol} BACKTEST SUMMARY (1H {cfg.ema_period} EMA Filter) ===")
+        for k, v in metrics.items():
+            print(f"{k:20s}: {v}")
+
+        if not trades_df.empty:
+            print("\n--- PnL by Time Slot ---")
+            print(trades_df.groupby("trigger_slot")["realized_pnl"].agg(trades="count", net_pnl="sum", avg_pnl="mean").round(2))
+
+            print("\n--- PnL by Side ---")
+            print(trades_df.groupby("side")["realized_pnl"].agg(trades="count", net_pnl="sum", avg_pnl="mean").round(2))
+
+            print("\n--- PnL by Exit Reason ---")
+            print(trades_df.groupby("exit_reason")["realized_pnl"].agg(trades="count", net_pnl="sum", avg_pnl="mean").round(2))
+
+            csv_name = f"{cfg.symbol.lower()}_ema7_trades.csv"
+            png_name = f"{cfg.symbol.lower()}_ema7_equity.png"
+            trades_df.to_csv(csv_name, index=False)
+            plot_performance(
+                equity_df,
+                f"{cfg.symbol} ({cfg.ticker}) — SL=2.0x ATR, MaxATR=$0.40, Split=50%, Ext=1.0x, Trail, 1H 7EMA",
+                png_name,
+            )
+            print(f"\nSaved: {csv_name} & {png_name}")
